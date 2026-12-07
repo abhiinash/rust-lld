@@ -3,54 +3,1156 @@
 # Trait Objects, Generics, and Dispatch
 
 ## Learning objectives
-- choose static or dynamic dispatch;
-- make trait objects object-safe;
-- evaluate allocation and monomorphization;
-- use associated types and generic parameters;
-- design plugin boundaries.
 
-## Static dispatch
+By the end of this chapter, you should be able to:
+
+- distinguish static dispatch from dynamic dispatch;
+- understand how Rust uses generics and monomorphization;
+- understand how trait objects represent runtime polymorphism;
+- recognize object-safety requirements, now commonly described as dyn compatibility;
+- use associated types and generic parameters appropriately;
+- choose between generics, trait objects, and enums;
+- evaluate compilation, binary-size, allocation, and runtime trade-offs;
+- design interfaces that support extensibility without introducing unnecessary abstraction;
+- use dynamic dispatch deliberately at architectural boundaries, including plugin systems.
+
+## 1. The problem: one behaviour, multiple implementations
+
+Imagine building a document-rendering application.
+
+The application supports multiple formatting strategies:
+
+- plain text;
+- Markdown;
+- HTML.
+
+All three perform the same broad operation: formatting some input text.
+
+However, their implementations differ.
+
+A straightforward design might define a common interface:
 
 ```rust
-trait Formatter { fn format(&self, text: &str) -> String; }
+trait Formatter {
+    fn format(&self, text: &str) -> String;
+}
+```
+
+Then each formatter implements that interface:
+
+```rust
 struct Plain;
-impl Formatter for Plain { fn format(&self, text: &str) -> String { text.to_owned() } }
+struct Markdown;
+struct Html;
 
-fn render<F: Formatter>(formatter: &F, text: &str) -> String { formatter.format(text) }
+impl Formatter for Plain {
+    fn format(&self, text: &str) -> String {
+        text.to_owned()
+    }
+}
+
+impl Formatter for Markdown {
+    fn format(&self, text: &str) -> String {
+        format!("**{text}**")
+    }
+}
+
+impl Formatter for Html {
+    fn format(&self, text: &str) -> String {
+        format!("<p>{text}</p>")
+    }
+}
 ```
 
-Generics can inline and specialize calls. They may increase binary size and type names.
+The three implementations share an interface but have different concrete types.
 
-## Dynamic dispatch
+Now consider the architectural question:
+
+How should another component receive a formatter?
+
+Should it know the concrete formatter type at compile time, or should it interact with an implementation selected at runtime?
+
+Rust supports both approaches.
+
+These are called **static dispatch** and **dynamic dispatch**.
+
+Understanding the difference is important because it affects how components are composed, extended, compiled, and executed.
+
+## 2. Static dispatch
+
+Static dispatch resolves which implementation should be called using type information available at compile time.
+
+In Rust, generics are a common way to express this.
 
 ```rust
-fn render_dyn(formatter: &dyn Formatter, text: &str) -> String { formatter.format(text) }
+trait Formatter {
+    fn format(&self, text: &str) -> String;
+}
+
+struct Plain;
+
+impl Formatter for Plain {
+    fn format(&self, text: &str) -> String {
+        text.to_owned()
+    }
+}
+
+fn render<F: Formatter>(formatter: &F, text: &str) -> String {
+    formatter.format(text)
+}
+
+fn main() {
+    let formatter = Plain;
+
+    let output = render(&formatter, "Hello Rust");
+
+    println!("{output}");
+}
 ```
 
-A trait object stores an implementation pointer. `dyn Trait` needs object-safe methods and cannot usually include generic methods.
-
-## Associated types
-
-Associated types keep relationships explicit:
+Look at the function signature:
 
 ```rust
-trait Repository { type Record; fn find(&self, id: u64) -> Option<Self::Record>; }
+fn render<F: Formatter>(formatter: &F, text: &str) -> String
 ```
 
-## Selection
+The generic parameter `F` represents a concrete type that implements `Formatter`.
 
-- Generics for one concrete graph and performance-sensitive code.
-- Trait objects for heterogeneous runtime sets.
-- Enums for closed variants.
-- Associated types when exact output types belong to implementation.
+When the function is used with `Plain`, the compiler knows that `F` is `Plain`.
 
-## Exercises
-1. Add object safety to a trait and test a failure.
-2. Replace a trait object with a generic formatter.
-3. Compare binary size and call behavior conceptually.
-4. Use associated types for a repository.
-5. Mix static and dynamic dispatch at a plugin boundary.
+It can therefore resolve the method call to the `Plain` implementation.
+
+### 2.1 Monomorphization
+
+Rust generally implements generic functions through a process called **monomorphization**.
+
+The compiler generates concrete versions of generic code for the concrete types with which it is used.
+
+Conceptually, this:
+
+```rust
+fn render<F: Formatter>(formatter: &F, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+When called with `Plain`, can be understood as producing a specialized version resembling:
+
+```rust
+fn render_plain(formatter: &Plain, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+The compiler performs the actual transformation. You do not write these specialized functions yourself.
+
+If another implementation is used:
+
+```rust
+fn render_html(formatter: &Html, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+the compiler can generate another specialized version.
+
+These are conceptual illustrations of monomorphization, not literal source code generated by the compiler.
+
+### 2.2 Advantages of static dispatch
+
+Static dispatch provides several benefits.
+
+**Compile-time method resolution**
+
+The compiler knows the concrete implementation being used.
+
+**Optimization opportunities**
+
+The compiler can optimize calls based on concrete types. Depending on the surrounding code and optimization settings, this may allow inlining and other optimizations.
+
+**No trait-object dispatch overhead**
+
+There is no need to look up the implementation through a trait object's vtable for the call.
+
+**Strong compile-time checking**
+
+The compiler verifies that the concrete type satisfies the trait bounds required by the function.
+
+### 2.3 Trade-offs
+
+Static dispatch is not free.
+
+**Potential binary-size growth**
+
+Different concrete types can require separate specialized versions of generic code.
+
+If a generic function is instantiated with many types, the resulting binary may become larger.
+
+**Compilation cost**
+
+More monomorphized code can increase compilation work.
+
+**Concrete types are part of the composition**
+
+The caller chooses a concrete type at compile time.
+
+A generic function cannot simply receive arbitrary implementations whose concrete types are unknown until runtime.
+
+That limitation is not necessarily a disadvantage. Many components should have their dependencies determined during construction rather than selected dynamically during execution.
+
+## 3. Dynamic dispatch
+
+Dynamic dispatch resolves the implementation at runtime.
+
+Rust provides trait objects for this purpose.
+
+Consider:
+
+```rust
+fn render_dyn(formatter: &dyn Formatter, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+The important part is:
+
+```rust
+&dyn Formatter
+```
+
+This means the function accepts a reference to a value implementing `Formatter`, without requiring the caller to expose its concrete type through the function's generic parameters.
+
+The implementation can be selected at runtime.
+
+For example:
+
+```rust
+fn main() {
+    let plain = Plain;
+    let html = Html;
+
+    let selected: &dyn Formatter = &html;
+
+    let output = render_dyn(selected, "Hello Rust");
+
+    println!("{output}");
+
+    let another: &dyn Formatter = &plain;
+
+    println!("{}", render_dyn(another, "Hello Rust"));
+}
+```
+
+Both concrete implementations can be used through the same trait-object interface.
+
+### 3.1 How does a trait object work?
+
+A trait object is represented using information about:
+
+1. the underlying concrete value;
+2. the implementation's method dispatch information.
+
+Conceptually:
+
+```text
+        &dyn Formatter
+               |
+        +------+------+
+        |             |
+        v             v
+    Data pointer   Vtable pointer
+        |             |
+        v             v
+    Concrete       Formatter
+    value          implementation
+```
+
+The vtable, or virtual method table, contains the information needed to dispatch supported trait methods for the concrete type.
+
+When this call occurs:
+
+```rust
+formatter.format(text);
+```
+
+the implementation is selected using the trait object's dispatch information.
+
+This is why trait objects provide dynamic dispatch.
+
+The exact internal representation is an implementation detail, but the data-pointer and vtable model is a useful way to understand the mechanism.
+
+### 3.2 Advantages of dynamic dispatch
+
+**Runtime flexibility**
+
+The concrete implementation does not need to be selected as a generic type parameter at the call site.
+
+**Heterogeneous collections**
+
+Different concrete types can be stored behind the same trait-object type.
+
+```rust
+let formatters: Vec<Box<dyn Formatter>> = vec![
+    Box::new(Plain),
+    Box::new(Markdown),
+    Box::new(Html),
+];
+```
+
+Every element has the same exposed type:
+
+```rust
+Box<dyn Formatter>
+```
+
+But the concrete values are different.
+
+**Extensible interfaces**
+
+A component can depend on a trait-object interface instead of being generic over every implementation.
+
+This is particularly useful when implementations are selected from configuration, loaded from registries, or supplied by extension mechanisms.
+
+### 3.3 Trade-offs
+
+Dynamic dispatch introduces different costs and constraints.
+
+- Method calls require runtime dispatch through the trait object.
+- The compiler has fewer opportunities for optimizations that depend on knowing the concrete implementation.
+- Trait objects generally require an indirection through a pointer.
+- Owning trait objects commonly involve heap allocation, although borrowing a trait object does not require a new allocation.
+- The trait must satisfy dyn-compatibility requirements.
+
+Dynamic dispatch is not automatically slow, and static dispatch is not automatically better.
+
+The important question is whether runtime flexibility is useful enough to justify the additional constraints.
+
+## 4. Generics and trait objects are separate design choices from ownership
+
+It is easy to confuse dynamic dispatch with heap allocation.
+
+They often appear together, but they are not the same thing.
+
+Consider these types:
+
+```rust
+&dyn Formatter
+Box<dyn Formatter>
+Arc<dyn Formatter>
+```
+
+All three use dynamic dispatch.
+
+However, their ownership relationships differ.
+
+| Type | Ownership relationship |
+|---|---|
+| `&dyn Formatter` | Borrowed trait object |
+| `Box<dyn Formatter>` | Uniquely owned trait object |
+| `Arc<dyn Formatter>` | Shared owned trait object |
+
+A borrowed trait object does not require allocating the underlying value on the heap.
+
+For example:
+
+```rust
+let formatter = Plain;
+
+let selected: &dyn Formatter = &formatter;
+```
+
+The concrete value remains owned by `formatter`.
+
+The trait-object reference merely provides access through the interface.
+
+By contrast:
+
+```rust
+let formatter: Box<dyn Formatter> = Box::new(Plain);
+```
+
+The box owns the concrete value through a heap allocation.
+
+This distinction follows directly from Chapter 47:
+
+- the pointer type determines ownership and indirection;
+- `dyn Trait` determines dynamic dispatch.
+
+**Dynamic dispatch does not inherently mean heap allocation.**
+
+## 5. Object safety and dyn compatibility
+
+Not every trait can be used as a trait object.
+
+Consider:
+
+```rust
+trait Formatter {
+    fn format(&self, text: &str) -> String;
+}
+```
+
+This trait can be used as:
+
+```rust
+&dyn Formatter
+```
+
+Now consider:
+
+```rust
+trait Processor {
+    fn process<T>(&self, value: T);
+}
+```
+
+This trait has a generic method.
+
+A trait object cannot generally support this method.
+
+Why?
+
+The method can be called with an arbitrary number of different types.
+
+With static dispatch, the compiler can generate specialized implementations for concrete types.
+
+With dynamic dispatch, the trait object needs a finite set of method entries that can be selected at runtime.
+
+An unrestricted generic method does not fit that model.
+
+### 5.1 Methods involving `Self`
+
+Consider:
+
+```rust
+trait Factory {
+    fn create() -> Self;
+}
+```
+
+This method returns `Self`.
+
+For a trait object, the concrete type behind `dyn Factory` is not known through the trait-object interface.
+
+There is no single known concrete return type for this method.
+
+Such a method prevents the trait from being used as a trait object unless it is excluded from the trait-object interface.
+
+One way to do that is:
+
+```rust
+trait Factory {
+    fn create() -> Self
+    where
+        Self: Sized;
+}
+```
+
+The `Self: Sized` requirement means this method is only available when the concrete type is known to have a compile-time size.
+
+It is not available through a trait object.
+
+### 5.2 What makes a trait dyn-compatible?
+
+The modern Rust Reference uses the term *dyn compatibility* for the restrictions traditionally called object safety.
+
+Some important rules include:
+
+- The trait must not require `Self: Sized`.
+- Its supertraits must also be dyn-compatible.
+- It cannot contain associated constants.
+- It cannot contain generic associated types.
+- Dispatchable methods must have supported receivers, such as `&self`, `&mut self`, or an appropriate owning pointer receiver.
+- Dispatchable methods cannot have unrestricted type parameters.
+- Methods returning `Self` are generally incompatible with dynamic dispatch unless excluded from the trait-object interface.
+
+These rules exist because a trait object must provide a coherent runtime interface despite hiding the concrete implementation type.
+
+The exact rules contain additional details, especially around associated types, receivers, and opaque return types. Consult the Rust Reference when designing advanced public traits.
+
+### 5.3 Excluding methods from the trait-object interface
+
+A trait can contain methods that are useful for generic code but unavailable through trait objects.
+
+```rust
+trait Processor {
+    fn process(&self, input: &str);
+
+    fn process_typed<T>(&self, value: T)
+    where
+        Self: Sized;
+}
+```
+
+The generic method requires `Self: Sized`.
+
+That keeps it from being part of the dynamically dispatched interface.
+
+The trait can still be used as:
+
+```rust
+&dyn Processor
+```
+
+through its compatible methods.
+
+This is useful when a trait needs to support both generic use and dynamic dispatch.
+
+## 6. Associated types
+
+Traits can also define associated types.
+
+An associated type represents a type relationship belonging to a particular implementation.
+
+Consider a repository abstraction:
+
+```rust
+trait Repository {
+    type Record;
+
+    fn find(&self, id: u64) -> Option<Self::Record>;
+}
+```
+
+Different repositories may return different record types.
+
+For example:
+
+```rust
+struct User {
+    id: u64,
+    name: String,
+}
+
+struct Product {
+    id: u64,
+    title: String,
+}
+
+struct UserRepository;
+
+impl Repository for UserRepository {
+    type Record = User;
+
+    fn find(&self, id: u64) -> Option<Self::Record> {
+        Some(User {
+            id,
+            name: String::from("Alice"),
+        })
+    }
+}
+
+struct ProductRepository;
+
+impl Repository for ProductRepository {
+    type Record = Product;
+
+    fn find(&self, id: u64) -> Option<Self::Record> {
+        Some(Product {
+            id,
+            title: String::from("Keyboard"),
+        })
+    }
+}
+```
+
+The associated type communicates an important relationship:
+
+- `UserRepository` produces `User`;
+- `ProductRepository` produces `Product`.
+
+The caller can use that relationship through the implementation.
+
+### 6.1 Associated types versus generic parameters
+
+These two trait definitions express different designs.
+
+Using an associated type:
+
+```rust
+trait Repository {
+    type Record;
+
+    fn find(&self, id: u64) -> Option<Self::Record>;
+}
+```
+
+Using a generic parameter:
+
+```rust
+trait Repository<T> {
+    fn find(&self, id: u64) -> Option<T>;
+}
+```
+
+The difference is in how the type relationship is represented.
+
+With an associated type, the implementation chooses its associated record type.
+
+With a generic trait parameter, the trait is parameterized by a type supplied as part of the implementation relationship.
+
+This distinction matters when a single concrete type needs to implement the same trait for multiple parameter types.
+
+For example:
+
+```rust
+trait Converter<T> {
+    fn convert(&self, input: &str) -> T;
+}
+```
+
+A single converter type could implement `Converter<String>` and `Converter<Vec<u8>>` separately.
+
+An associated type would instead establish one selected output type for a particular implementation.
+
+### 6.2 Associated types and trait objects
+
+Associated types can be used with trait objects when the required associated types are specified.
+
+For example:
+
+```rust
+trait Repository {
+    type Record;
+
+    fn find(&self, id: u64) -> Option<Self::Record>;
+}
+```
+
+A trait object can specify the associated type:
+
+```rust
+&dyn Repository<Record = User>
+```
+
+This says that the trait object exposes the repository interface with `User` as its record type.
+
+Without specifying an associated type required by the trait, the compiler may not have enough information to construct the trait-object type.
+
+The important distinction is that associated types express relationships between implementations and their related types. They do not automatically imply dynamic dispatch.
+
+## 7. Choosing between generics, trait objects, and enums
+
+Rust offers multiple ways to represent alternative implementations.
+
+Choosing the correct one depends on whether the set of implementations is known and how the system needs to extend them.
+
+### 7.1 Generics: when concrete types are known
+
+Use generics when a component should operate on a concrete implementation selected at compile time.
+
+```rust
+fn render<F: Formatter>(formatter: &F, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+Good situations include:
+
+- reusable algorithms;
+- performance-sensitive components;
+- statically composed application services;
+- library APIs that should support many concrete implementations;
+- cases where specialization and compiler optimization opportunities are useful.
+
+Generics are especially natural when the caller already knows which implementation it wants.
+
+### 7.2 Trait objects: when runtime heterogeneity matters
+
+Use trait objects when the concrete implementation may vary at runtime.
+
+```rust
+fn render_dyn(formatter: &dyn Formatter, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+Good situations include:
+
+- plugin registries;
+- runtime-selected implementations;
+- collections of heterogeneous objects;
+- application extension points;
+- boundaries where callers should not need to know concrete implementation types.
+
+A plugin system, for example, may register several implementations of the same interface.
+
+The application can then select one based on configuration or runtime conditions.
+
+### 7.3 Enums: when the alternatives are known
+
+Sometimes dynamic dispatch is unnecessary.
+
+If the set of possible implementations is closed and known, an enum can be a simpler solution.
+
+```rust
+enum OutputFormat {
+    Plain,
+    Markdown,
+    Html,
+}
+
+impl OutputFormat {
+    fn format(&self, text: &str) -> String {
+        match self {
+            OutputFormat::Plain => text.to_owned(),
+            OutputFormat::Markdown => format!("**{text}**"),
+            OutputFormat::Html => format!("<p>{text}</p>"),
+        }
+    }
+}
+```
+
+The compiler knows every possible variant.
+
+The implementation can use pattern matching to select the appropriate behaviour.
+
+Advantages include:
+
+- no trait-object vtable dispatch;
+- no separate heap allocation required just to represent the choice;
+- explicit and exhaustive handling of variants;
+- a clear representation of a closed set of alternatives.
+
+However, adding a new variant changes the enum definition and can require updates to every exhaustive match.
+
+Enums are not necessarily the best option for an open extension system.
+
+### 7.4 Comparison
+
+| Design | Best suited for | Main trade-off |
+|---|---|---|
+| Generics | Compile-time-selected implementations | Monomorphization and concrete type coupling |
+| Trait objects | Runtime-selected heterogeneous implementations | Dynamic dispatch and dyn-compatibility constraints |
+| Enums | Closed, known alternatives | Adding variants requires updating consumers |
+
+There is no universal winner.
+
+The correct choice depends on the system's extension requirements.
+
+## 8. A practical architectural example: notification services
+
+Imagine an application that sends notifications.
+
+It supports:
+
+- email;
+- SMS;
+- push notifications.
+
+We can represent the shared behaviour using a trait:
+
+```rust
+trait Notifier {
+    fn send(&self, message: &str);
+}
+```
+
+Each service implements it.
+
+```rust
+struct EmailNotifier;
+struct SmsNotifier;
+struct PushNotifier;
+
+impl Notifier for EmailNotifier {
+    fn send(&self, message: &str) {
+        println!("Email: {message}");
+    }
+}
+
+impl Notifier for SmsNotifier {
+    fn send(&self, message: &str) {
+        println!("SMS: {message}");
+    }
+}
+
+impl Notifier for PushNotifier {
+    fn send(&self, message: &str) {
+        println!("Push: {message}");
+    }
+}
+```
+
+Now consider three different architectures.
+
+### Architecture A: compile-time selection
+
+```rust
+fn notify<N: Notifier>(notifier: &N, message: &str) {
+    notifier.send(message);
+}
+```
+
+The caller selects a concrete notifier type.
+
+This is suitable when the application composes its dependencies during construction and the implementation does not need to change dynamically.
+
+### Architecture B: runtime selection
+
+```rust
+fn notify(notifier: &dyn Notifier, message: &str) {
+    notifier.send(message);
+}
+```
+
+The caller can supply different implementations through the same interface.
+
+This is suitable when the selected notifier depends on runtime configuration.
+
+For example, the application may load its preferred provider from a configuration file.
+
+### Architecture C: closed alternatives
+
+```rust
+enum NotificationService {
+    Email(EmailNotifier),
+    Sms(SmsNotifier),
+    Push(PushNotifier),
+}
+```
+
+The application explicitly represents the supported alternatives.
+
+This works well when the set of implementations is fixed and controlled by the application.
+
+### What does the architecture tell us?
+
+The trait itself does not determine how the application should select implementations.
+
+The same trait can support generic functions, trait-object interfaces, and enum-based designs.
+
+The design decision comes from the requirements:
+
+- Is the implementation known during compilation?
+- Is it selected at runtime?
+- Can external developers supply new implementations?
+- Is the set of alternatives closed?
+- Does the application need to store multiple implementations together?
+
+The answer determines the appropriate dispatch mechanism.
+
+## 9. Plugin boundaries and extensibility
+
+Dynamic dispatch is especially useful when building plugin architectures.
+
+Imagine a text editor that supports extensions.
+
+Each extension can implement a shared interface:
+
+```rust
+trait Plugin {
+    fn name(&self) -> &str;
+    fn execute(&self);
+}
+```
+
+The application can store registered plugins:
+
+```rust
+struct PluginManager {
+    plugins: Vec<Box<dyn Plugin>>,
+}
+```
+
+The manager does not need to know the concrete type of each plugin.
+
+It only needs to know that every registered plugin implements `Plugin`.
+
+A simplified registration method might look like:
+
+```rust
+impl PluginManager {
+    fn register(&mut self, plugin: Box<dyn Plugin>) {
+        self.plugins.push(plugin);
+    }
+
+    fn execute_all(&self) {
+        for plugin in &self.plugins {
+            plugin.execute();
+        }
+    }
+}
+```
+
+The manager can execute every plugin through the shared interface.
+
+### 9.1 Why this is useful
+
+The application can add new implementations without changing the manager's internal iteration logic.
+
+For example:
+
+- a spell-checking plugin;
+- a Markdown preview plugin;
+- a syntax-highlighting plugin;
+- a document-export plugin.
+
+All can be represented through the same trait-object interface.
+
+This separates the plugin manager from the concrete implementation details.
+
+### 9.2 Trait objects do not automatically provide binary plugin loading
+
+There is an important distinction here.
+
+A collection of `Box<dyn Plugin>` values supports runtime polymorphism within a compatible Rust program.
+
+It does not automatically create a stable binary plugin interface across independently compiled dynamic libraries.
+
+Rust trait-object layouts and many Rust ABI details are not guaranteed to be stable across compiler versions or independently compiled components.
+
+A real cross-library plugin system needs an explicitly designed boundary.
+
+Common approaches include:
+
+- a stable C ABI;
+- opaque handles;
+- explicit function tables;
+- carefully designed data representations;
+- serialization or message-based communication;
+- dedicated plugin frameworks that handle ABI concerns.
+
+A trait object is a useful internal abstraction, but it is not by itself a complete plugin-loading architecture.
+
+This distinction becomes important when designing extensible systems rather than merely organizing code within one application.
+
+## 10. Mixing static and dynamic dispatch
+
+Static and dynamic dispatch do not have to be competing architectural choices.
+
+A system can use both.
+
+Consider an application that uses generic functions internally but exposes a trait-object interface at an extension boundary.
+
+```rust
+trait Formatter {
+    fn format(&self, text: &str) -> String;
+}
+
+fn render<F: Formatter>(formatter: &F, text: &str) -> String {
+    formatter.format(text)
+}
+
+fn render_plugin(formatter: &dyn Formatter, text: &str) -> String {
+    render(formatter, text)
+}
+```
+
+The generic function can be instantiated with the trait-object reference type itself.
+
+Inside that particular instantiation, calls through the trait object still use dynamic dispatch.
+
+This illustrates an important point: generic code does not guarantee that every operation inside it is statically dispatched.
+
+The concrete generic type may itself contain a dynamically dispatched interface.
+
+A more common architectural approach is:
+
+1. use dynamic dispatch at a boundary where implementations are selected or registered;
+2. keep the internal algorithms generic or concrete where their requirements are known;
+3. avoid spreading trait objects through the entire application without a reason.
+
+This gives the system flexibility without forcing every internal function to become dynamically dispatched.
+
+## 11. Performance considerations
+
+Dispatch decisions can affect runtime and build characteristics, but performance should not be judged using a single rule.
+
+### Static dispatch
+
+Potential advantages:
+
+- direct calls when the implementation is known;
+- more opportunities for inlining;
+- specialization for concrete types.
+
+Potential costs:
+
+- increased binary size;
+- more compilation work;
+- more generated code for multiple instantiations.
+
+### Dynamic dispatch
+
+Potential advantages:
+
+- shared code paths across implementations;
+- smaller or simpler generic instantiation requirements at some boundaries;
+- runtime extensibility.
+
+Potential costs:
+
+- indirect method calls;
+- reduced optimization opportunities in some situations;
+- possible pointer indirection;
+- additional allocation when an owning pointer such as `Box` is used.
+
+The actual effect depends on the compiler, optimization settings, workload, and surrounding code.
+
+For many applications, the cost of dispatch is negligible compared with network requests, database access, disk I/O, or other expensive operations.
+
+Do not introduce complex generic architecture merely to avoid a trait-object call.
+
+Likewise, do not introduce trait objects everywhere just to make an API look flexible.
+
+Measure when performance matters.
+
+## 12. Common mistakes
+
+### Mistake 1: Assuming generics are always faster
+
+Generics provide optimization opportunities, but they can increase binary size and compilation work.
+
+Static dispatch is not automatically the best choice for every component.
+
+### Mistake 2: Assuming trait objects always allocate
+
+A borrowed trait object such as `&dyn Formatter` does not require a new heap allocation.
+
+Allocation depends on the pointer and ownership strategy.
+
+### Mistake 3: Using dynamic dispatch when alternatives are closed
+
+If an enum clearly represents a small, fixed set of alternatives, it may be simpler than a trait-object architecture.
+
+### Mistake 4: Making every trait dyn-compatible unnecessarily
+
+Some traits are designed for generic compile-time use.
+
+There is no requirement that every trait should work as a trait object.
+
+Do not weaken a useful generic interface solely to make `dyn Trait` possible.
+
+### Mistake 5: Confusing associated types with generic parameters
+
+They express different relationships.
+
+Associated types are selected by an implementation, while generic parameters make the trait itself parameterized.
+
+Choose based on the intended relationship, not merely syntax preference.
+
+### Mistake 6: Treating trait objects as a complete plugin system
+
+Trait objects provide runtime polymorphism inside a compatible Rust program.
+
+They do not establish a stable ABI, safe dynamic-library loading mechanism, or versioning strategy.
+
+Those require separate architectural decisions.
+
+### Mistake 7: Exposing concrete implementation types unnecessarily
+
+An API that returns or accepts concrete implementation types can couple callers to implementation details.
+
+When callers only need behaviour, a trait-based interface may provide a better boundary.
+
+However, abstraction should be introduced where it provides real value, not simply because traits are available.
+
+## 13. Exercises
+
+### Exercise 1 — Add object safety to a trait and test a failure
+
+Create a trait with:
+
+- a normal method taking `&self`;
+- a generic method;
+- a method returning `Self`.
+
+Attempt to use the trait as a trait object.
+
+Identify which methods prevent dyn compatibility.
+
+Modify the trait using appropriate constraints, such as `Self: Sized`, and explain which methods remain available through the trait-object interface.
+
+### Exercise 2 — Replace a trait object with a generic formatter
+
+Start with:
+
+```rust
+fn render_dyn(formatter: &dyn Formatter, text: &str) -> String {
+    formatter.format(text)
+}
+```
+
+Rewrite it using a generic type parameter.
+
+Compare:
+
+- the function signatures;
+- the information available to the compiler;
+- the flexibility of callers;
+- the resulting dispatch mechanism.
+
+Explain which version better suits a reusable formatting function and why.
+
+### Exercise 3 — Compare binary size and call behaviour conceptually
+
+Create a generic function that accepts several concrete formatter types.
+
+Compare it with a function accepting `&dyn Formatter`.
+
+Discuss:
+
+- monomorphization;
+- possible code duplication;
+- indirect calls;
+- optimization opportunities;
+- compilation cost;
+- binary size.
+
+Do not assume that one design is always smaller or faster. Explain the conditions that can affect the outcome.
+
+### Exercise 4 — Use associated types for a repository
+
+Design a repository trait with an associated `Record` type.
+
+Implement it for two different repository types.
+
+Then explain:
+
+- why each implementation can choose a different record type;
+- how the caller refers to the associated type;
+- how an associated type differs from a generic trait parameter;
+- how the associated type would be specified when using a compatible trait object.
+
+### Exercise 5 — Mix static and dynamic dispatch at a plugin boundary
+
+Design a plugin interface using a trait object.
+
+The application should register multiple plugin implementations and execute them through a manager.
+
+Use dynamic dispatch at the registration boundary.
+
+Then identify one internal operation that could use generics instead.
+
+Explain why mixing the two approaches can be a better architecture than forcing the entire application to use one dispatch mechanism.
 
 ## Chapter summary
 
-Dispatch and ownership are separate choices. Generics optimize compile-time specialization; trait objects hold heterogeneous implementations. Associated types express implementation-specific relationships without runtime dispatch.
+Rust provides multiple ways to express polymorphism.
+
+Generics commonly use static dispatch. The compiler knows the concrete types and can generate specialized implementations through monomorphization.
+
+Trait objects use dynamic dispatch. They allow different concrete implementations to be accessed through a common runtime interface.
+
+A trait must satisfy dyn-compatibility requirements before it can be used as a trait object. Generic methods and certain uses of `Self` are common reasons a trait cannot be used directly through `dyn Trait`.
+
+Associated types express relationships between a trait implementation and its related types. They are distinct from generic trait parameters and can be specified when constructing compatible trait-object types.
+
+Enums provide another option when the possible alternatives are known and closed.
+
+The central principle is:
+
+**Use generics when compile-time knowledge is useful, trait objects when runtime heterogeneity is required, and enums when the alternatives are known and controlled.**
+
+Ownership and dispatch are separate decisions. A trait object can be borrowed, uniquely owned, or shared, depending on the pointer type used.
+
+### Connection to the next chapter
+
+This chapter examined how Rust represents different implementations of the same behaviour.
+
+Chapter 49, *The Type-State Pattern*, takes a different approach to compile-time guarantees.
+
+Instead of selecting between implementations, type-state uses different types to represent different lifecycle phases.
+
+The goal is to make invalid operations unavailable through the type system rather than detecting them only at runtime.
